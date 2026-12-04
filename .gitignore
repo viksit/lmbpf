@@ -1,0 +1,6 @@
+build/
+*.o
+__pycache__/
+*.pyc
+.venv/
+*.json
