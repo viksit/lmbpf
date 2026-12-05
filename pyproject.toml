@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ebpf-lm-head"
+version = "0.2.0"
+description = "Kernel-coupled decoding: enforce Linux eBPF dynamic taint inside an LLM's output head with zero GPU-CPU sync stalls."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Viksit Gaur", email = "198669+viksit@users.noreply.github.com"}
+]
+keywords = ["ebpf", "llm", "security", "logits-processor", "mlx", "agents", "linux-kernel"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+mlx = ["mlx>=0.20.0", "mlx-lm>=0.20.0"]
+torch = ["torch>=2.1.0", "transformers>=4.40.0"]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+ebpf-lm-head = "ebpf_lm_head.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/viksit/ebpf-lm-head"
+Repository = "https://github.com/viksit/ebpf-lm-head"
+
+[tool.setuptools.packages.find]
+where = ["src"]
