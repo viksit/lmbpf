@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import mlx.core as mx
 from mlx_lm import load, stream_generate
 
-from ebpf_lm_head import (
+from lmbpf import (
     ZeroSyncMLXOneBitLogitsProcessor,
     ZeroSyncOneBitGrammarMLX,
 )

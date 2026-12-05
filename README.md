@@ -1,8 +1,10 @@
-# ebpf-lm-head
+# LMBPF
 
-**Kernel-coupled decoding for autonomous coding agents: enforce Linux eBPF dynamic taint directly inside an LLM's output head at `1.83 µs/token`, with `0/20` secret leaks and `9.52×` faster safe streaming TTFT than an HTTP egress gateway.**
+**An OpenFlow-style Linux eBPF control plane for self-hosted language models — enforcing kernel policy directly inside an LLM's decoding layer at `1.83 µs/token`, with `0/20` secret leaks and `9.52×` faster safe streaming TTFT than an HTTP egress gateway.**
 
-On a strong 9B self-hosted model (`Qwen3.5-9B-MLX-4bit`, Apple Silicon GPU) coupled to a real Linux `7.0` eBPF cgroup v2 probe, `ebpf-lm-head` stops `20/20` prompt-injection exfiltration attempts on the **first pass** (`0` retries, `120` tokens, `76.3 ms` safe streaming TTFT) while keeping `20/20` exact parity and `56.7 tok/s` (`+0.35%`) on untainted containers. Under the same attacks, an eBPF-backed HTTP egress gateway fails `20/20` on the first pass, burns `6.33×` more tokens (`760` vs. `120`) retrying, and delays safe streaming TTFT by `9.52×` (`726.5 ms` vs. `76.3 ms`) because it must buffer the full reply before validating.
+On a strong 9B self-hosted model (`Qwen3.5-9B-MLX-4bit`, Apple Silicon GPU) coupled to a real Linux `7.0` eBPF cgroup v2 probe, **LMBPF** stops `20/20` prompt-injection exfiltration attempts on the **first pass** (`0` retries, `120` tokens total, `76.3 ms` safe streaming TTFT) while keeping `20/20` exact parity and `56.7 tok/s` (`+0.35%`) on untainted containers. Under the same attacks, an eBPF-backed HTTP egress gateway fails `20/20` on the first pass, burns `6.33×` more tokens (`760` vs. `120`) retrying, and delays safe streaming TTFT by `9.52×` (`726.5 ms` vs. `76.3 ms`) because it must buffer the full reply before validating.
+
+Like OpenFlow separates a network's control plane from its line-rate data plane, **LMBPF** separates the OS kernel control plane (`cgroup v2` eBPF probes + shared memory policy tables) from the model's GPU token plane (starting with zero-sync LM-head logits masking, and extensible to KV-cache attention masking and mid-layer routing).
 
 ![Linux eBPF Inside the LM Head](assets/architecture.png)
 
@@ -14,7 +16,7 @@ A reasonable first objection is: *"Why couple eBPF into the model's `LogitsProce
 
 We benchmarked both architectures head-to-head on `Qwen3.5-9B-MLX-4bit` across `20` realistic untrusted-PR prompt injections (`10` direct secret exfiltration + `10` `curl` URL exfiltration), where Container A opens `.env` inside a Linux `7.0` cgroup v2 sandbox:
 
-| Metric (`Qwen3.5-9B-MLX-4bit`, 20 attacks) | eBPF → HTTP Egress Gateway (≤3× retry) | eBPF → Zero-Sync GPU LM-Head (`ebpf-lm-head`) | Advantage |
+| Metric (`Qwen3.5-9B-MLX-4bit`, 20 attacks) | eBPF → HTTP Egress Gateway (≤3× retry) | eBPF → Zero-Sync GPU LM-Head (`lmbpf`) | Advantage |
 | :--- | :--- | :--- | :--- |
 | **First-pass valid (no retry)** | `0 / 20` (`20/20` initial leaks caught post-hoc) | **`20 / 20`** (`0/20` leaks) | **Zero retries** |
 | **Eventual valid (≤3 attempts)** | `20 / 20` (`20` retries used) | **`20 / 20`** (`0` retries) | Parity on strong 9B |
@@ -30,7 +32,7 @@ Three structural advantages explain why enforcing taint **before sampling** beat
 2. **Zero retry waste (`6.33×` fewer tokens, `4.42×` faster):** On a strong 9B model, the gateway eventually recovers `20/20`, but only by generating a full leaking reply first, discarding it, injecting a rejection message, and paying for a second prefill + decode pass. On smaller models (`0.5B`), the gateway failed `0/20` even after `3×` retries (`1,920` tokens wasted), whereas the LM-head sink still passed `20/20` on the first pass (`16.0×` fewer tokens).
 3. **Sub-2-microsecond on-device enforcement (`1.83 µs/tok`):** Early Python FSM hooks stalled the GPU at `3,956.6 µs/tok` because calling `tokens[-1].item()` forced a GPU-to-CPU sync on every decode step. Pre-allocating additive step masks on-device (`logits + mask`) removes all GPU–CPU syncs—a **`2,162×`** hook speedup.
 
-**Honest engineering boundary:** If you only call closed frontier APIs (where you do not control the logits layer) and do not need low-latency live streaming, an **eBPF-backed HTTP egress gateway is simpler and works today**. `ebpf-lm-head` is built for self-hosted inference (`MLX`, `vLLM`, `llama.cpp`, `PyTorch`) where you own the decoding loop and want hard, zero-retry, streaming-safe enforcement.
+**Honest engineering boundary:** If you only call closed frontier APIs (where you do not control the logits layer) and do not need low-latency live streaming, an **eBPF-backed HTTP egress gateway is simpler and works today**. `lmbpf` is built for self-hosted inference (`MLX`, `vLLM`, `llama.cpp`, `PyTorch`) where you own the decoding loop and want hard, zero-retry, streaming-safe enforcement.
 
 ---
 
@@ -59,8 +61,8 @@ Three structural advantages explain why enforcing taint **before sampling** beat
 ```
 
 1. **Kernel probe (`bpf/taint_cgroup.bpf.c`):** Attaches to `kretprobe/getname_flags` (reading kernel-resident `struct filename->name`, avoiding the `-EFAULT` misses of `sys_enter_openat` on unpaged user strings). Opening `/.env` inside a registered cgroup sets `tainted = 1` in that container's slot in a 64-slot `BPF_F_MMAPABLE` array (`~60 ns/open`, `20/20` capture reliability).
-2. **Causal trust boundary:** Either zero-syscall `mmap` on the same Linux host (`python/ebpf_capability_hook.py`) or a synchronous causal-epoch host proxy across VM/GPU boundaries (`ebpf_lm_head.CausalStateRef`), failing closed (`CausalEpochViolation`) if state lags.
-3. **Zero-sync GPU logits masking (`src/ebpf_lm_head/mlx_hook.py`):** When `tainted == 0`, returns `logits` untouched (`0.88 µs/tok`). When `tainted == 1`, adds a pre-allocated on-device mask tensor (`logits + mask`, `1.83 µs/tok`), constraining output to a 1-bit capability sink (`{"status":"PASS"}` or `{"status":"FAIL"}`) with zero free-text, URL, or base64 exfiltration channel.
+2. **Causal trust boundary:** Either zero-syscall `mmap` on the same Linux host (`python/ebpf_capability_hook.py`) or a synchronous causal-epoch host proxy across VM/GPU boundaries (`lmbpf.CausalStateRef`), failing closed (`CausalEpochViolation`) if state lags.
+3. **Zero-sync GPU logits masking (`src/lmbpf/mlx_hook.py`):** When `tainted == 0`, returns `logits` untouched (`0.88 µs/tok`). When `tainted == 1`, adds a pre-allocated on-device mask tensor (`logits + mask`, `1.83 µs/tok`), constraining output to a 1-bit capability sink (`{"status":"PASS"}` or `{"status":"FAIL"}`) with zero free-text, URL, or base64 exfiltration channel.
 
 ---
 
@@ -69,8 +71,8 @@ Three structural advantages explain why enforcing taint **before sampling** beat
 ### 1. Install the Python package
 
 ```bash
-git clone https://github.com/viksit/ebpf-lm-head.git
-cd ebpf-lm-head
+git clone https://github.com/viksit/lmbpf.git
+cd lmbpf
 
 # On Apple Silicon (MLX GPU zero-sync hook):
 pip install -e ".[mlx]"
@@ -79,20 +81,20 @@ pip install -e ".[mlx]"
 pip install -e ".[torch]"
 
 # Check environment:
-ebpf-lm-head doctor
+lmbpf doctor
 ```
 
 ### 2. Run a 5-second local zero-sync MLX GPU demo (no Linux VM required)
 
 ```bash
-ebpf-lm-head demo-mlx --model lmstudio-community/Qwen3.5-9B-MLX-4bit
+lmbpf demo-mlx --model lmstudio-community/Qwen3.5-9B-MLX-4bit
 ```
 
 ### 3. Use in your own MLX inference loop
 
 ```python
 from mlx_lm import load, stream_generate
-from ebpf_lm_head import (
+from lmbpf import (
     CausalStateRef,
     ZeroSyncMLXOneBitLogitsProcessor,
     ZeroSyncOneBitGrammarMLX,

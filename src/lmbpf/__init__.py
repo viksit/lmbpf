@@ -1,4 +1,4 @@
-"""ebpf-lm-head: Kernel-coupled decoding for autonomous coding agents."""
+"""lmbpf: An OpenFlow-style Linux eBPF control plane for self-hosted language models."""
 
 from .mlx_hook import (
     CausalEpochViolation,

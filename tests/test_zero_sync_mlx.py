@@ -1,7 +1,7 @@
 """Unit tests for zero-sync MLX GPU logits masking and causal epoch enforcement."""
 import unittest
 
-from ebpf_lm_head import (
+from lmbpf import (
     CausalEpochViolation,
     CausalStateRef,
     ZeroSyncMLXOneBitLogitsProcessor,

@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ebpf-lm-head"
+name = "lmbpf"
 version = "0.2.0"
-description = "Kernel-coupled decoding: enforce Linux eBPF dynamic taint inside an LLM's output head with zero GPU-CPU sync stalls."
+description = "LMBPF: An OpenFlow-style Linux eBPF control plane for self-hosted language models."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
@@ -31,11 +31,11 @@ torch = ["torch>=2.1.0", "transformers>=4.40.0"]
 dev = ["pytest>=8.0.0"]
 
 [project.scripts]
-ebpf-lm-head = "ebpf_lm_head.cli:main"
+lmbpf = "lmbpf.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/viksit/ebpf-lm-head"
-Repository = "https://github.com/viksit/ebpf-lm-head"
+Homepage = "https://github.com/viksit/lmbpf"
+Repository = "https://github.com/viksit/lmbpf"
 
 [tool.setuptools.packages.find]
 where = ["src"]

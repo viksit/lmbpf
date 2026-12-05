@@ -1,4 +1,4 @@
-"""CLI for ebpf-lm-head environment checks and local zero-sync MLX demos."""
+"""CLI for lmbpf environment checks and local zero-sync MLX demos."""
 from __future__ import annotations
 
 import argparse
@@ -16,7 +16,7 @@ from . import (
 
 
 def cmd_doctor() -> int:
-    print(f"ebpf-lm-head {__version__}")
+    print(f"lmbpf {__version__}")
     print(f"platform: {platform.system()} {platform.release()} ({platform.machine()})")
     for tool in ("clang", "bpftool", "limactl"):
         path = shutil.which(tool)
@@ -81,7 +81,7 @@ def cmd_demo_mlx(model_id: str) -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="ebpf-lm-head")
+    parser = argparse.ArgumentParser(prog="lmbpf")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("doctor", help="Check eBPF toolchain and MLX/PyTorch availability")
     demo = sub.add_parser("demo-mlx", help="Run a local zero-sync MLX GPU logits mask demo")
