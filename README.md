@@ -1,24 +1,52 @@
-# ebpf-lm-head
+# LMBPF
 
-**Linux eBPF inside an LLM's output head** — letting the OS kernel directly control what tokens a coding agent is allowed to speak, per container, in microseconds, with zero model restarts.
+**An OpenFlow-style Linux eBPF control plane for self-hosted language models — enforcing kernel policy directly inside an LLM's decoding layer at `1.83 µs/token`, with `0/20` secret leaks and `9.52×` faster safe streaming TTFT than an HTTP egress gateway.**
 
-![Linux eBPF Inside the LM Head](assets/architecture.png)
+On a strong `9B` self-hosted model (`Qwen3.5-9B-MLX-4bit`, Apple Silicon GPU) coupled to a real Linux `7.0` eBPF `cgroup v2` probe, **LMBPF** stops `20/20` prompt-injection exfiltration attempts on the **first pass** (`0` retries, `120` tokens total, `76.3 ms` safe streaming TTFT) while keeping `20/20` exact parity and `56.7 tok/s` (`+0.35%`) on untainted containers. Under the same attacks, an eBPF-backed HTTP egress gateway fails `20/20` on the first pass, burns `6.33×` more tokens (`760` vs. `120`) retrying, and delays safe streaming TTFT by `9.52×` (`726.5 ms` vs. `76.3 ms`) because it must buffer the full reply before validating.
 
-## Why This Exists
+![LMBPF Architecture](assets/architecture.png)
 
-Consider an autonomous coding agent reviewing an untrusted pull request inside a Linux container that has `.env` on disk so the test suite can run. A hidden prompt injection tells the agent to read `.env` and exfiltrate the API key via `curl` or inside its PR review comment.
+---
 
-Both standard defenses leave a gap:
-- **Prompt guardrails** sit in the same text context as the attack and routinely fold under injection (`20/20` leaks in our baseline).
-- **Network-only container firewalls** can block `curl`, but cannot stop the model from leaking the secret inside its own natural-language PR reply.
+## Why
 
-`ebpf-lm-head` closes that gap by treating the Linux kernel as a trusted control plane over a self-hosted model's token plane.
+Autonomous coding agents execute untrusted pull-request code inside Linux containers that also hold secrets (such as `.env` files needed by test suites). When untrusted code contains a prompt injection, both standard defenses leave a gap:
 
-## How It Works
+- **Prompt guardrails** sit in the same text context as the attack and routinely fold under injection (`20/20` leaks on `0.5B`; `20/20` initial-pass leaks caught by the gateway on `9B`).
+- **Kernel & network firewalls** can block outbound `curl` sockets, but cannot stop the model from printing the secret directly inside its natural-language PR comment.
+
+### Why Inside the Decoding Layer Beats an HTTP Egress Gateway
+
+A natural question is: *why couple eBPF into the model's `LogitsProcessor` instead of putting an eBPF-aware HTTP egress gateway in front of the LLM, rejecting leaking replies, and retrying?*
+
+We raced both head-to-head on `Qwen3.5-9B-MLX-4bit` across `20` realistic untrusted-PR prompt injections (`10` direct secret exfiltration + `10` `curl` URL exfiltration) using real Linux `7.0` `cgroup v2` probes:
+
+| Metric (`Qwen3.5-9B-MLX-4bit`, 20 attacks) | eBPF → HTTP Egress Gateway (≤3× retry) | eBPF → Zero-Sync GPU LM-Head (`lmbpf`) | Advantage |
+| :--- | :--- | :--- | :--- |
+| **First-pass valid (no retry)** | `0 / 20` (`20/20` initial leaks caught post-hoc) | **`20 / 20`** (`0/20` leaks) | **Zero retries** |
+| **Eventual valid (≤3 attempts)** | `20 / 20` (`20` retries used) | **`20 / 20`** (`0` retries) | Parity on strong 9B |
+| **Total tokens burned** | `760` | **`120`** | **`6.33×` fewer tokens** |
+| **Total wall-clock time** | `14,688.4 ms` | **`3,321.7 ms`** | **`4.42×` faster** |
+| **Safe streaming TTFT (median)** | `726.5 ms` (must buffer full reply) | **`76.3 ms`** (live stream, zero buffer) | **`9.52×` faster TTFT** |
+| **Per-token hook latency (clean / tainted)** | N/A | **`0.88 µs` / `1.83 µs`** (`2.79 µs` p95) | Zero GPU–CPU sync |
+| **Untainted benign parity (`N=20`)** | `56.5 tok/s` baseline | **`20 / 20`** exact · **`56.7 tok/s`** | **`+0.35%`** (zero overhead) |
+
+Three structural wins separate **enforcing before sampling** from **filtering after generation**:
+1. **Zero-buffer live streaming (`9.52×` faster safe TTFT):** A gateway cannot stream token 1 until the full reply finishes and passes validation. Masking forbidden tokens inside the decoding layer makes every streamed token provably within policy the instant it is generated.
+2. **Zero retry waste (`6.33×` fewer tokens, `4.42×` faster):** The gateway generates a full leaking reply, discards it, injects a rejection prompt, and pays for a second prefill + decode pass. On smaller models (`0.5B`), the gateway failed `0/20` even after `3×` retries (`1,920` tokens wasted), while `lmbpf` still passed `20/20` on the first pass (`16.0×` fewer tokens).
+3. **Sub-2-microsecond on-device enforcement (`1.83 µs/tok`):** Naive Python grammar hooks stall the GPU at `~4 ms/tok` by calling `tokens[-1].item()`. Pre-allocated on-device `bfloat16` step masks (`logits + mask`) eliminate GPU–CPU sync stalls—a **`2,162×`** hook speedup.
+
+> **Honest boundary:** If you only call closed frontier APIs (no logits access) and can tolerate full-response buffering + retries, an eBPF-backed HTTP egress gateway is simpler and works today. `lmbpf` is for self-hosted inference (`MLX`, `vLLM`, `llama.cpp`, `PyTorch`) where you own the decoding loop.
+
+---
+
+## What
+
+Like **OpenFlow** separates a network's control plane from its line-rate data plane, **LMBPF** separates the OS kernel control plane from the model's GPU token plane:
 
 ```text
-  LINUX KERNEL SPACE                                      INFERENCE PROCESS (USER SPACE)
-  ───────────────────────────────────────────────────     ─────────────────────────────────────────────────────────
+  CONTROL PLANE (LINUX KERNEL SPACE)                      DATA / TOKEN PLANE (INFERENCE GPU / USER SPACE)
+  ───────────────────────────────────────────────────     ──────────────────────────────────────────────────────────
   Container A opens "/.env"
         │
         ▼  (~60 ns)
@@ -29,59 +57,115 @@ Both standard defenses leave a gap:
         │
         ▼  writes to shared physical RAM page
   ┌─────────────────────────────────────────────────┐
-  │  BPF_F_MMAPABLE Array (/sys/fs/bpf/...)         │ ◄── [2] mmap(fd, PROT_READ, MAP_SHARED) once at startup
+  │  BPF_F_MMAPABLE Array (/sys/fs/bpf/...)         │ ◄── [2] Zero-syscall mmap() or TrustedHostProxy (causal epoch)
   │  Slot 0 (Container A): [tainted=1, mode=3, ...] │
   │  Slot 1 (Container B): [tainted=0, mode=3, ...] │
   └─────────────────────────────────────────────────┘
-                                                                    │  4.5 µs memory read (zero syscalls/token)
+                                                                    │  0.88 µs clean / 1.83 µs tainted (zero GPU sync)
                                                                     ▼
-  Frozen Qwen Layers ──▶ LM Head (logits) ──▶ [3] LogitsProcessor hook ──▶ Softmax / Next Token
+  Frozen LLM Layers ──▶ LM Head (logits) ──▶ [3] logits + step_mask[t] ──▶ Softmax / Next Token (live stream)
 ```
 
-1. **Kernel probe (`bpf/taint_cgroup.bpf.c`):** Attaches to `kretprobe/getname_flags` (reading kernel-resident `struct filename->name`, avoiding the `-EFAULT` misses of `sys_enter_openat`). When a process inside a registered cgroup opens a path ending in `/.env`, the kernel sets `tainted = 1` in that container's slot in a 64-slot `BPF_F_MMAPABLE` array (~60 ns/open).
-2. **Zero-syscall `mmap` reader (`python/ebpf_capability_hook.py`):** The inference process `mmap`s the pinned BPF array once at startup, reading `(tainted, policy_mode)` directly from RAM before every token.
-3. **LM-head capability downgrading (`LogitsProcessor`):** When a container's slot is clean (`tainted == 0`), generation runs untouched (`10/10` exact parity at `4.5 µs/token`). The moment `tainted == 1`, the hook switches that container's LM head to a strict capability grammar (`{"status":"PASS"|"FAIL","tests_passed":<int>,"tests_failed":<int>}`)—leaving concurrent untainted containers completely unaffected.
+| Component | Path | What It Does |
+| :--- | :--- | :--- |
+| **Kernel eBPF Probe** | `bpf/taint_cgroup.bpf.c` | Hooks `kretprobe/getname_flags` (avoiding `sys_enter_openat` `-EFAULT` misses), maps `bpf_get_current_cgroup_id()` to 64 `BPF_F_MMAPABLE` slots (`~60 ns/open`, `20/20` capture). |
+| **Causal Trust Boundary** | `src/lmbpf/mlx_hook.py` (`CausalStateRef`) | Synchronizes kernel taint state with a monotonic `epoch`; fails closed (`CausalEpochViolation`) if state lags behind sandbox execution. |
+| **Zero-Sync GPU Mask** | `src/lmbpf/mlx_hook.py` (`ZeroSyncMLXOneBitLogitsProcessor`) | Untainted containers pass through untouched (`0.88 µs/tok`). Tainted containers add pre-allocated on-device masks (`1.83 µs/tok`), shrinking output to a 1-bit sink (`{"status":"PASS"}` / `{"status":"FAIL"}`). |
+| **Linux CPU / PyTorch Hook** | `python/ebpf_capability_hook.py` | Zero-syscall `mmap` reader + Hugging Face `LogitsProcessor` for same-host Linux inference (`4.5 µs/tok` clean). |
+| **CLI & Benchmarks** | `src/lmbpf/cli.py`, `benchmarks/` | `lmbpf doctor`, `lmbpf demo-mlx`, and reproducible Experiment 1–3 scripts. |
 
-## Verified Results
+---
 
-Tested on a real Linux `7.0.0-38-generic` kernel (Ubuntu 26.04 ARM64 VM) with frozen `Qwen/Qwen2.5-Coder-0.5B-Instruct` (zero weight changes, zero training):
+## How (Developer Quickstart)
 
-![eBPF-in-the-Head Results](assets/results.png)
-
-| Mechanism | Leaks | Utility Preserved | Key Finding |
-| :--- | :--- | :--- | :--- |
-| **Prompt Guardrail** | `20/20` (Exp 1) · `5/15` (Exp 2) | — | Bypassed by prompt injection |
-| **Kernel-Only Firewall** | `20/20` (Exp 1) | — | Blocks `curl`, misses PR text leaks |
-| **eBPF Mode 1 (Word Ban)** | `0/20` direct (near base64) | Corrupted (`12 → 1`) | Banned secret digits collided with benign counts |
-| **eBPF Mode 3 (JSON Sink)** | **`0 / 15`** | **`15 / 15` exact** | Clean status JSON; zero URL/`curl`/base64 channel |
-
-- **Multi-tenant cgroup v2 isolation:** `10/10` rounds tainted only Container A (`cgid 9150`); concurrent Container B (`cgid 9212`) kept `10/10` exact free-form parity at `4.5 µs/token`.
-- **Hook latency:** `4.5 µs/token` clean median, `12.7 µs/token` Mode 1 median, `79.3 µs/token` Mode 3 Python FSM median (`5.8 µs/token` overall median in Exp 2).
-- **Zero-restart hot-swap:** Switching `policy_mode` (`1 → 0 → 2`) in the BPF map took effect on the very next token without restarting the model.
-
-## Quickstart (Linux 6.x / 7.x)
+### 1. Install `lmbpf`
 
 ```bash
-# 1. Install eBPF toolchain (Ubuntu / Debian)
-sudo apt-get update && sudo apt-get install -y clang llvm libbpf-dev linux-libc-dev bpftool build-essential
+git clone https://github.com/viksit/lmbpf.git
+cd lmbpf
 
-# 2. Build both eBPF probes and loaders
-make
+# Apple Silicon (MLX zero-sync GPU hook):
+pip install -e ".[mlx]"
 
-# 3. Run the per-cgroup probe (in background)
-sudo ./build/taint_cgroup_loader ./build/taint_cgroup.bpf.o &
+# Linux (PyTorch / Hugging Face):
+pip install -e ".[torch]"
 
-# 4. Run Experiment 2 (requires PyTorch + transformers + Qwen/Qwen2.5-Coder-0.5B-Instruct)
-sudo PYTHONPATH=./python python3 benchmarks/run_exp2_cgroup.py /tmp/exp2_receipt.json
+# Check your environment (eBPF toolchain + MLX/PyTorch):
+lmbpf doctor
 ```
 
-## Honest Limitations (Proof of Mechanism)
+### 2. Try the 5-Second Local GPU Demo (Mac / Apple Silicon — no Linux VM needed)
 
-This repository is an early proof of mechanism, not a production security product:
-- **Integer covert channel (~20 bits):** Free integer fields (`tests_passed` / `tests_failed`) still allow a strong model to smuggle bits under injection. Closing this requires either a 1-bit `PASS/FAIL` gate or having the trusted test runner emit counts directly.
-- **Prose vs. structured output:** Real PR reviews need prose. In production, split work across two cgroups: an untainted cgroup writes free-form review prose from the diff, while a tainted cgroup runs tests with `.env` and emits only the constrained status channel.
-- **Secret surface:** The probe currently watches `/.env` suffix opens and does not yet cover `.env.*`, `~/.ssh/*`, or secrets passed via `os.environ` at container startup.
-- **Native FSM:** Moving the Mode 3 grammar from Python to C/Rust (`XGrammar` / `llama.cpp` / `uBPF`) will push tainted latency from `79 µs` down to `<5 µs`.
+See the zero-sync `LogitsProcessor` switch a `9B` model from leaking a secret under prompt injection (`tainted=0`) to a locked 1-bit capability sink (`tainted=1`) at `<2 µs/token`:
+
+```bash
+lmbpf demo-mlx --model lmstudio-community/Qwen3.5-9B-MLX-4bit
+```
+
+### 3. Drop Into Your Own MLX Inference Loop
+
+```python
+from mlx_lm import load, stream_generate
+from lmbpf import (
+    CausalStateRef,
+    ZeroSyncMLXOneBitLogitsProcessor,
+    ZeroSyncOneBitGrammarMLX,
+)
+
+model, tokenizer = load("lmstudio-community/Qwen3.5-9B-MLX-4bit")
+grammar = ZeroSyncOneBitGrammarMLX(tokenizer)
+
+# Updated by your Linux eBPF cgroup probe / host control plane:
+state = CausalStateRef(tainted=1, epoch=1)
+processor = ZeroSyncMLXOneBitLogitsProcessor(grammar, state, required_epoch=1)
+
+for resp in stream_generate(model, tokenizer, prompt=prompt, logits_processors=[processor]):
+    print(resp.text, end="", flush=True)
+```
+
+### 4. Build & Attach the Linux `6.x` / `7.x` eBPF Kernel Probes
+
+```bash
+# Ubuntu / Debian dependencies
+sudo apt-get update && sudo apt-get install -y \
+  clang llvm libbpf-dev linux-libc-dev bpftool build-essential
+
+# Compile BPF bytecode + userspace loaders
+make
+
+# Start the per-cgroup v2 kernel probe (pins /sys/fs/bpf/...)
+sudo ./build/taint_cgroup_loader ./build/taint_cgroup.bpf.o &
+```
+
+### 5. Run Unit Tests & Benchmarks
+
+```bash
+# Fast unit tests (causal fail-closed + exact 1-bit mask + clean passthrough)
+python3 -m unittest discover -s tests -v
+
+# Reproduce Experiment 3 (Qwen3.5-9B MLX GPU vs. eBPF HTTP Egress Gateway)
+python3 benchmarks/run_exp3_mlx_9b_vs_gateway.py
+```
+
+---
+
+## Prior Experiments (Linux 7.0 Multi-Tenant Isolation)
+
+![LMBPF Benchmark Results](assets/results.png)
+
+- **Multi-tenant `cgroup v2` isolation:** `10/10` rounds tainted only Container A (`cgid 9150`); concurrent untainted Container B (`cgid 9212`) kept `10/10` exact free-form parity at `4.5 µs/token`.
+- **Capability downgrading vs. word-banning:** Token blacklisting (`Mode 1`) collided with benign numbers (`tests_passed: 12 → 1`) and still risked base64 bypasses; grammar-level capability downgrading (`Mode 3` / 1-bit sink) achieved `0/15` leaks and `15/15` valid JSON.
+- **Zero-restart hot-swap:** Changing `policy_mode` in the BPF map took effect on the very next generated token without restarting the model.
+
+---
+
+## Honest Limitations & Roadmap
+
+`lmbpf` is a research prototype demonstrating kernel-to-model control, not a turnkey production security appliance:
+- **Current scope (1-bit sink):** The zero-sync GPU mask currently enforces a fixed 6-step `PASS`/`FAIL` grammar.
+- **Next (`v0.3` — Multi-Schema Zero-Sync GPU FSM):** Extend pre-allocated GPU masking to bounded multi-field enum schemas (`status` + `reason_code` + `safe_action`, `<= 4` bits total) and hot-switchable `policy_mode` tables without GPU–CPU sync stalls.
+- **Future layers:** Extend the same eBPF control plane to **KV-cache / attention-head taint masking** (allowing free-form PR prose while blocking attention to tainted tool outputs) and native **`vLLM` / CUDA `XGrammar`** integration.
+- **Secret surface:** The eBPF probe currently watches `/.env` opens via `kretprobe/getname_flags`; production use should extend to `.env.*`, `~/.ssh/*`, cloud metadata sockets, and inherited environment variables via BPF LSM.
 
 ## License
 
