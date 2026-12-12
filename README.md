@@ -123,6 +123,30 @@ for resp in stream_generate(model, tokenizer, prompt=prompt, logits_processors=[
     print(resp.text, end="", flush=True)
 ```
 
+### Run the multi-schema benchmark on the QML2 Lima fixture
+
+QML2E5 uses two policies with eight valid JSON replies each. Both policies share
+`status` and `reason_code`. Mode 1 permits `LOG` or `WAIT` for `safe_action`.
+Mode 2 permits `BLOCK` or `STOP`. These mode numbers belong to this experiment.
+A trusted caller can switch modes before the action token is selected. A later
+switch aborts the generation. Each fixed policy permits three bits of choice
+in the reply body.
+
+The benchmark uses the cached 4-bit Qwen3.5-9B model and the running Lima
+fixture `ebpf-llm-exp`. It requires the fixture's attached cgroup probe, pinned
+`qml2_cgroup_map` and `qml2_cgroup_slots`, and loader at
+`/tmp/qml2_build/taint_cgroup_loader`. It reserves a new cgroup and slot for
+the run and checks cleanup on exit.
+
+```bash
+PYTHONPATH=src python3 benchmarks/run_qml2e5.py /path/to/new-receipt.json
+```
+
+The receipt includes both switch directions, all 20 paired HTTP requests, and
+the bytes returned to the client. It reports time to the first body byte of a
+valid reply. It measures host hook dispatch during decoding and times a
+separate mask call that waits for the GPU to finish.
+
 ### 4. Build & Attach the Linux `6.x` / `7.x` eBPF Kernel Probes
 
 ```bash
